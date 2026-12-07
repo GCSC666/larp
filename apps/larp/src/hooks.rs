@@ -315,6 +315,18 @@ mod ui_pool_tests {
         assert_eq!(ui_pool_bytes_for_layout((3840, 2160), (3440, 1440)), 106 << 20);
         assert_eq!(ui_pool_bytes_for_layout((7680, 2160), (5120, 1440)), 188 << 20);
         assert_eq!(ui_pool_bytes_for_layout((3840, 2160), (5120, 1440)), 124 << 20);
+        for (res, expected) in [
+            ((2560, 1080), 88 << 20),
+            ((3840, 1080), 98 << 20),
+            ((3840, 1200), 102 << 20),
+            ((3840, 1600), 114 << 20),
+            ((5120, 2160), 150 << 20),
+            ((7680, 2160), 192 << 20),
+        ] {
+            assert_eq!(ui_pool_bytes_for(res.0, res.1), expected, "{res:?}");
+            let cave = settings_cave_bytes(0x1_4000_0000, res, (3840, 2160), None).unwrap();
+            assert!(!cave.is_empty(), "{res:?}");
+        }
     }
 }
 

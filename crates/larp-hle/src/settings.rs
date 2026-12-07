@@ -29,7 +29,10 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use larp_game::hooks::SettingsManager;
-use larp_game::settings::{BLOCK_SIZE, Kind, SETTINGS, Setting, Target, When, size, size_of};
+use larp_game::settings::{
+    BLOCK_SIZE, Kind, SETTINGS, Setting, Target, When, is_native_ultrawide,
+    parse_custom_ultrawide_size, size, size_of,
+};
 
 pub use menu::{
     BACK, CONFIRM, DOWN, FIRST_PERSON, LEFT, NEXT_PAGE, PREV_PAGE, RESET, RESET_ALL, RIGHT, TOGGLE, UP, from_pad,
@@ -75,7 +78,8 @@ impl Opt {
     fn when(&self, live: bool) -> When {
         match self.def.when {
             _ if matches!(self.def.target, Target::HudPlacement | Target::HudScale)
-                && larp_gpu::hud_layout::virtual_hud() =>
+                && larp_gpu::hud_layout::virtual_hud()
+                && larp_core::NATIVE_OUTPUT.get().is_some() =>
             {
                 if larp_gpu::hud_layout::live() {
                     When::Reset
@@ -196,6 +200,15 @@ fn output_size_alias(text: &str) -> &str {
     }
 }
 
+fn parse_output_size_env(s: &Setting, text: &str) -> Option<f64> {
+    let key = output_size_alias(text);
+    s.choices
+        .iter()
+        .find(|c| c.text.eq_ignore_ascii_case(key))
+        .map(|c| c.value)
+        .or_else(|| parse_custom_ultrawide_size(key).map(|(w, h)| size(w, h)))
+}
+
 /// The choice of `s` whose text is `value` (any case) or whose number it
 /// is; `Some(None)` for `default`, `None` if it is neither.
 fn parse(s: &Setting, value: &str) -> Option<Pick> {
@@ -281,11 +294,9 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "6" => Some(5.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
-        // One of the title's sizes, by its text (`2560x1440`) or shorthand (`1440p`).
-        Target::OutputSize { .. } => {
-            let key = output_size_alias(&text);
-            s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(key)).map(|c| c.value)
-        }
+        // One of the title's sizes, by its text (`2560x1440`) or shorthand (`1440p`),
+        // or a validated custom ultrawide `<WxH>` size.
+        Target::OutputSize { .. } => parse_output_size_env(s, &text),
         // The levels down, 0 to 2 (0 or 1 for a switch), or one of the
         // option's own values.
         Target::TextureDetail | Target::FirstPerson => match text.trim() {
@@ -846,7 +857,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
                 // HUD/menus scale properly and match the patched UI memory pool (Issues #7, #14).
                 if (w, h) != (3840, 2160) {
                     write(block, 0x638, Kind::Bool, 1.0);
-                    let active = if larp_gpu::hud_layout::virtual_hud() {
+                    let active = if is_native_ultrawide((w, h)) && larp_gpu::hud_layout::virtual_hud() {
                         larp_gpu::hud_layout::active_virtual_size()
                     } else {
                         None
@@ -1168,5 +1179,43 @@ mod tests {
         assert_eq!(scale_from_env("0.75"), Some(("0.75".to_owned(), 0.75)));
         assert_eq!(scale_from_env("0.2"), None);
         assert_eq!(scale_from_env("junk"), None);
+    }
+
+    fn resolution_from_env(value: &str) -> Option<(String, f64)> {
+        const VAR: &str = "LARP_TEST_2980_RESOLUTION";
+        let def = SETTINGS
+            .iter()
+            .find(|s| matches!(s.target, Target::OutputSize { .. }))
+            .unwrap();
+        let s = Setting {
+            env: Some(VAR),
+            ..*def
+        };
+        // SAFETY: only this test reads or writes this variable.
+        unsafe { std::env::set_var(VAR, value) };
+        let got = env(&s);
+        // SAFETY: as above.
+        unsafe { std::env::remove_var(VAR) };
+        got
+    }
+
+    #[test]
+    fn resolution_env_takes_ultrawide_presets_and_custom_sizes() {
+        for (raw, expected) in [
+            ("1440p", (2560, 1440)),
+            ("2560x1080", (2560, 1080)),
+            ("3840x1080", (3840, 1080)),
+            ("3840x1200", (3840, 1200)),
+            ("3840x1600", (3840, 1600)),
+            ("5120x2160", (5120, 2160)),
+            ("7680x2160", (7680, 2160)),
+            ("6880x2880", (6880, 2880)),
+        ] {
+            let got = resolution_from_env(raw).expect(raw);
+            assert_eq!(size_of(got.1), expected, "{raw}");
+        }
+        for invalid in ["1920x1200", "3441x1440", "7680x1440", "not-a-size"] {
+            assert_eq!(resolution_from_env(invalid), None, "{invalid}");
+        }
     }
 }

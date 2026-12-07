@@ -39,6 +39,8 @@ cbuffer Params : register(b0) {
     float exposure_mul;
     float paper_white_nits;
     uint flags;
+    float wing_param;
+    float edge_inset;
 };
 struct Corner {
     float4 at : SV_Position;
@@ -61,8 +63,42 @@ float3 linear_to_pq(float3 nits) {
     float3 p = pow(y, 0.1593017578125);
     return pow((0.8359375 + 18.8515625 * p) / (1.0 + 18.6875 * p), 78.84375);
 }
+float wing_mask_alpha(float left_u, float right_u, float y) {
+    float4 l = plane.SampleLevel(stretch, float2(left_u, y), 0.0);
+    float4 r = plane.SampleLevel(stretch, float2(right_u, y), 0.0);
+    float l_max = max(l.r, max(l.g, l.b));
+    float r_max = max(r.r, max(r.g, r.b));
+    if (l.a >= 0.90 && r.a >= 0.90 && l_max <= 0.03 && r_max <= 0.03) {
+        return min(l.a, r.a);
+    }
+    return 0.0;
+}
 float4 texel(Corner c) : SV_Target {
-    float4 col = plane.Sample(stretch, c.uv);
+    float4 col;
+    if ((flags & 4u) != 0u) {
+        // 16:9 interface plane centered over wider native ultrawide output: wing_param = u_scale (> 1.0).
+        float content_u = (c.uv.x - 0.5) * wing_param + 0.5;
+        if (content_u < 0.0 || content_u > 1.0) {
+            float mask_a = wing_mask_alpha(edge_inset, 1.0 - edge_inset, c.uv.y);
+            if (mask_a <= 0.0) {
+                return float4(0.0, 0.0, 0.0, 0.0);
+            }
+            return float4(0.0, 0.0, 0.0, mask_a);
+        }
+        col = plane.SampleLevel(stretch, float2(content_u, c.uv.y), 0.0);
+    } else if ((flags & 8u) != 0u) {
+        // Full-width or scaled ultrawide interface plane: wing_param = centered 16:9 span ratio (< 1.0).
+        col = plane.SampleLevel(stretch, c.uv, 0.0);
+        float half_margin = 0.5 * (1.0 - wing_param);
+        if (c.uv.x < half_margin || c.uv.x > 1.0 - half_margin) {
+            float mask_a = wing_mask_alpha(half_margin + edge_inset, 1.0 - half_margin - edge_inset, c.uv.y);
+            if (mask_a > 0.0) {
+                return float4(0.0, 0.0, 0.0, mask_a);
+            }
+        }
+    } else {
+        col = plane.Sample(stretch, c.uv);
+    }
     // flags & 2: SDR UI plane over HDR10 PQ back buffer
     if ((flags & 2u) != 0u) {
         float3 lin709 = pow(saturate(col.rgb), 2.2);
@@ -175,7 +211,7 @@ impl Pass {
                     Constants: D3D12_ROOT_CONSTANTS {
                         ShaderRegister: 0,
                         RegisterSpace: 0,
-                        Num32BitValues: 3,
+                        Num32BitValues: 5,
                     },
                 },
                 ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
@@ -339,6 +375,60 @@ pub(crate) fn aspect_viewport(buf: [u32; 2]) -> Option<D3D12_VIEWPORT> {
     aspect_viewport_for(buf, win)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum WingMode {
+    None,
+    Centered16x9 { u_scale: f32, edge_inset: f32 },
+    FullWidth { content_ratio: f32, edge_inset: f32 },
+}
+
+impl WingMode {
+    fn flags_and_params(self) -> (u32, f32, f32) {
+        match self {
+            Self::None => (0, 0.0, 0.0),
+            Self::Centered16x9 { u_scale, edge_inset } => (4, u_scale, edge_inset),
+            Self::FullWidth { content_ratio, edge_inset } => (8, content_ratio, edge_inset),
+        }
+    }
+}
+
+fn ultrawide_wing_mode(
+    blend: bool,
+    hud_active: bool,
+    native_output: Option<(u32, u32)>,
+    target_size: [u32; 2],
+    plane_size: [u64; 2],
+) -> WingMode {
+    let [tw, th] = target_size;
+    let [pw, ph] = plane_size;
+    if !blend
+        || native_output != Some((tw, th))
+        || tw == 0
+        || th == 0
+        || pw == 0
+        || ph == 0
+        || u64::from(tw) * 9 <= u64::from(th) * 16
+    {
+        return WingMode::None;
+    }
+    let content_ratio = (f64::from(th) * 16.0 / 9.0) / f64::from(tw);
+    let edge_inset = (2.0 / pw as f32).min(0.02);
+    let is_plane_16_9 = pw * 9 == ph * 16;
+    if !hud_active && is_plane_16_9 {
+        WingMode::Centered16x9 {
+            u_scale: (1.0 / content_ratio) as f32,
+            edge_inset,
+        }
+    } else if hud_active || pw * 9 > ph * 16 {
+        WingMode::FullWidth {
+            content_ratio: content_ratio as f32,
+            edge_inset,
+        }
+    } else {
+        WingMode::None
+    }
+}
+
 pub(crate) fn record(
     host: &crate::host::Host,
     list: &ID3D12GraphicsCommandList,
@@ -375,17 +465,37 @@ pub(crate) fn record(
         let hdr = crate::hdr::hdr_active();
         let exposure_mul = if blend { 1.0f32 } else { exposure_ev().exp2() };
         let paper_white = crate::hdr::paper_white();
-        let flags: u32 = if hdr && blend {
+        let base_flags: u32 = if hdr && blend {
             2
         } else if hdr {
             1
         } else {
             0
         };
-        let constants = [exposure_mul.to_bits(), paper_white.to_bits(), flags];
+        let wing = if blend {
+            let source = plane.GetDesc();
+            ultrawide_wing_mode(
+                blend,
+                crate::hud_layout::active(),
+                larp_core::NATIVE_OUTPUT.get().copied(),
+                size,
+                [source.Width, u64::from(source.Height)],
+            )
+        } else {
+            WingMode::None
+        };
+        let (wing_flags, wing_param, edge_inset) = wing.flags_and_params();
+        let flags = base_flags | wing_flags;
+        let constants = [
+            exposure_mul.to_bits(),
+            paper_white.to_bits(),
+            flags,
+            wing_param.to_bits(),
+            edge_inset.to_bits(),
+        ];
         list.SetGraphicsRoot32BitConstants(1, constants.len() as u32, constants.as_ptr().cast(), 0);
         let window_viewport = aspect_viewport(size);
-        let mut vp = window_viewport.unwrap_or(D3D12_VIEWPORT {
+        let vp = window_viewport.unwrap_or(D3D12_VIEWPORT {
             TopLeftX: 0.0,
             TopLeftY: 0.0,
             Width: size[0] as f32,
@@ -393,15 +503,6 @@ pub(crate) fn record(
             MinDepth: 0.0,
             MaxDepth: 1.0,
         });
-        if blend && !crate::hud_layout::active()
-            && larp_core::NATIVE_OUTPUT.get() == Some(&(size[0], size[1])) {
-            let source = plane.GetDesc();
-            if source.Height > 0 && source.Width * 9 == u64::from(source.Height) * 16 {
-                let width = vp.Width * (size[1] as f32 * 16.0 / 9.0) / size[0] as f32;
-                vp.TopLeftX += (vp.Width - width) * 0.5;
-                vp.Width = width;
-            }
-        }
         if !blend && window_viewport.is_some() {
             list.ClearRenderTargetView(target, &[0.0, 0.0, 0.0, 1.0], None);
         }
@@ -431,5 +532,49 @@ mod tests {
         let uw = aspect_viewport_for([3840, 2160], [3440, 1440]).unwrap();
         assert_eq!(uw.TopLeftY, 0.0);
         assert!((uw.Width - 2857.67).abs() < 1.0);
+    }
+
+    #[test]
+    fn ultrawide_wing_mode_handles_centered_edge_virtual_and_16_9() {
+        assert_eq!(
+            ultrawide_wing_mode(false, false, Some((5120, 1440)), [5120, 1440], [3840, 2160]),
+            WingMode::None
+        );
+        assert_eq!(
+            ultrawide_wing_mode(true, false, Some((3840, 2160)), [3840, 2160], [3840, 2160]),
+            WingMode::None
+        );
+        assert_eq!(
+            ultrawide_wing_mode(true, false, Some((5120, 1440)), [2560, 1440], [3840, 2160]),
+            WingMode::None
+        );
+
+        let centered_32_9 = ultrawide_wing_mode(true, false, Some((5120, 1440)), [5120, 1440], [3840, 2160]);
+        assert!(matches!(centered_32_9, WingMode::Centered16x9 { u_scale, .. } if (u_scale - 2.0).abs() < 1e-4));
+        assert_eq!(centered_32_9.flags_and_params().0, 4);
+
+        let centered_3840 = ultrawide_wing_mode(true, false, Some((3840, 1080)), [3840, 1080], [3840, 2160]);
+        assert!(matches!(centered_3840, WingMode::Centered16x9 { u_scale, .. } if (u_scale - 2.0).abs() < 1e-4));
+
+        let centered_21_9 = ultrawide_wing_mode(true, false, Some((3440, 1440)), [3440, 1440], [3840, 2160]);
+        assert!(matches!(centered_21_9, WingMode::Centered16x9 { u_scale, .. } if (u_scale - 1.34375).abs() < 1e-4));
+
+        let edge_hud = ultrawide_wing_mode(true, true, Some((5120, 1440)), [5120, 1440], [3840, 2160]);
+        assert!(matches!(edge_hud, WingMode::FullWidth { content_ratio, .. } if (content_ratio - 0.5).abs() < 1e-4));
+        assert_eq!(edge_hud.flags_and_params().0, 8);
+
+        let virtual_hud = ultrawide_wing_mode(true, false, Some((5120, 1440)), [5120, 1440], [7680, 2160]);
+        assert!(matches!(virtual_hud, WingMode::FullWidth { content_ratio, .. } if (content_ratio - 0.5).abs() < 1e-4));
+        assert_eq!(virtual_hud.flags_and_params().0, 8);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn plane_shaders_compile_with_fxc() {
+        use windows::core::s;
+        let vs = crate::host::compile(SOURCE, s!("corner"), s!("vs_5_1")).unwrap();
+        let ps = crate::host::compile(SOURCE, s!("texel"), s!("ps_5_1")).unwrap();
+        assert!(!vs.is_empty());
+        assert!(!ps.is_empty());
     }
 }
