@@ -350,11 +350,9 @@ const DLSS_DEPTH_INVERTED: i32 = 1 << 3;
 const DLSS_AUTO_EXPOSURE: i32 = 1 << 6;
 /// `NVSDK_NGX_DLSS_Hint_Render_Preset_M`: the preset requested by default.
 const PRESET_M: u32 = 13;
-/// The first-generation transformer preset NVIDIA recommends away from
-/// Performance and Ultra Performance.
+/// The first-generation transformer preset NVIDIA recommends for the
+/// DLAA / Quality / Balanced / Ultra Quality modes.
 const PRESET_K: u32 = 11;
-/// The DLSS 4.5 transformer preset for Ultra Performance.
-const PRESET_L: u32 = 12;
 /// "Let the quality-mode table choose" in [`PRESET`].
 const PRESET_AUTO: u8 = 255;
 /// Nothing asked yet in [`PRESET`]; 255 is taken, so use 254.
@@ -970,7 +968,7 @@ fn preset_name(preset: u32) -> String {
 }
 
 /// The preset a feature at `quality` asks for: an explicit preset as it is,
-/// `auto` per NVIDIA's recommendation (M at Performance, L at Ultra
+/// `auto` per NVIDIA's recommendation (M at Performance and Ultra
 /// Performance, K at the other modes). `quality` is [`perf_quality`]'s.
 fn preset_for(quality: i32) -> u32 {
     let asked = preset();
@@ -981,11 +979,11 @@ fn preset_for(quality: i32) -> u32 {
 }
 
 /// NVIDIA's recommended model for an [`perf_quality`] value when `auto` is
-/// asked.
+/// asked: K for the higher render scales, M for Performance and Ultra
+/// Performance.
 fn auto_preset(quality: i32) -> u32 {
     match quality {
-        0 => PRESET_M,
-        3 => PRESET_L,
+        0 | 3 => PRESET_M,
         _ => PRESET_K,
     }
 }
@@ -1004,7 +1002,7 @@ pub fn ask_model(preset: Option<u32>) {
 pub fn preset_status() -> String {
     let asked = preset();
     if asked == u32::from(PRESET_AUTO) {
-        "auto (K at DLAA/Quality/Balanced, M at Performance, L at Ultra Performance)".to_owned()
+        "auto (K at DLAA/Quality/Balanced/UltraQuality, M at Performance/Ultra Performance)".to_owned()
     } else {
         format!("preset {}", preset_name(asked))
     }
@@ -1985,7 +1983,7 @@ mod tests {
             assert_eq!(preset_name(auto_preset(quality)), "K", "{quality}");
         }
         assert_eq!(preset_name(auto_preset(0)), "M");
-        assert_eq!(preset_name(auto_preset(3)), "L");
+        assert_eq!(preset_name(auto_preset(3)), "M");
     }
 }
 

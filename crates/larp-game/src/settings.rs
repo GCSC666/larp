@@ -430,7 +430,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "dlss_preset",
         page: Page::Picture,
         label: "DLSS model preset",
-        about: "Which NGX model DLSS Super Resolution runs. Auto follows NVIDIA's recommendation for the mode in use (K at DLAA, Quality and Balanced, M at Performance and L at Ultra Performance). K and J are first-generation transformer models; M and L are DLSS 4.5 second-generation transformer models, with M tuned for Performance and L for Ultra Performance. The default asks M, the same model as LARP_DLSS_PRESET when it is unset. Takes effect at the next start.",
+        about: "Which NGX model DLSS Super Resolution runs. Auto follows NVIDIA's recommendation: K at DLAA, Quality, Balanced and Ultra Quality, M at Performance and Ultra Performance. K and J are first-generation transformer models; M and L are DLSS 4.5 second-generation transformer models. The default asks M, the same model as LARP_DLSS_PRESET when it is unset. Takes effect at the next start.",
         target: Target::DlssPreset,
         choices: &[
             c("auto", 255.0),
